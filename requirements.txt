@@ -1,0 +1,4 @@
+flet
+requests
+pyodbc
+python-dotenv
