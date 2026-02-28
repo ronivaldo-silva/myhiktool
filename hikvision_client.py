@@ -511,4 +511,34 @@ class HikvisionClient:
             logging.error(f"Error setting advertising mode for {self.ip}: {e}")
             raise e
 
+    def reboot_device(self):
+        """
+        Reinicia o equipamento (reboot).
+        Método: PUT
+        Endpoint: /ISAPI/System/reboot
+        """
+        endpoint = "/ISAPI/System/reboot"
+        
+        try:
+            response = self._put_request(endpoint)
+            # Tenta converter o XML de resposta
+            content = response.text
+            
+            import re
+            content_cleaned = re.sub(r' xmlns="[^"]+"', '', content, count=1)
+            content_cleaned = re.sub(r' xmlns:[a-zA-Z0-9]+="[^"]+"', '', content_cleaned)
+            
+            try:
+                root = ET.fromstring(content_cleaned)
+                status_string = root.find(".//statusString")
+                if status_string is not None:
+                    return {"status": status_string.text, "raw": content}
+            except Exception:
+                pass
+                
+            return {"status": "OK", "raw": content}
+
+        except Exception as e:
+            logging.error(f"Erro ao reiniciar o dispositivo {self.ip}: {e}")
+            raise e
 
