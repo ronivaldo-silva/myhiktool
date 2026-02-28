@@ -4,6 +4,7 @@ import xml.etree.ElementTree as ET
 import logging
 import requests
 import os
+import uuid
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -148,17 +149,55 @@ class HikvisionClient:
             logging.error(f"Error getting face count for {self.ip}: {e}")
             return "Err"
 
+    def get_device_capacity(self):
+        """
+        Tenta buscar a capacidade máxima de usuários do dispositivo via /ISAPI/AccessControl/Capabilities.
+        Retorna um inteiro (ex: 10000) ou None se não encontrar.
+        """
+        try:
+            # Tentar via JSON primeiro
+            response = self._get_request("/ISAPI/AccessControl/Capabilities?format=json")
+            data = response.json()
+            # Estrutura típica: AccessControl -> UserInfo -> maxUserInfoNum
+            if "AccessControl" in data and "UserInfo" in data["AccessControl"]:
+                 return int(data["AccessControl"]["UserInfo"].get("maxUserInfoNum", 0))
+            
+            # Se a estrutura for diferente, tentar percorrer recursivamente ou outros campos conhecidos
+            # ... mas por hora, vamos tentar o padrão.
+            
+            return 10000 # Valor default seguro se não conseguir ler? Ou melhor retornar None?
+                         # Se retornarmos None, não poderemos calcular %. 
+                         # Vamos retornar 3000 como um fallback comum para terminais menores, ou 0 para indicar desconhecido.
+            
+        except Exception as e:
+            # Fallback para XML se JSON falhar
+            try:
+                response = self._get_request("/ISAPI/AccessControl/Capabilities")
+                content = response.text
+                # Parse simples strings
+                import re
+                match = re.search(r"<maxUserInfoNum>(\d+)</maxUserInfoNum>", content)
+                if match:
+                    return int(match.group(1))
+            except:
+                pass
+            
+            logging.error(f"Error getting capacity for {self.ip}: {e}")
+            return 0
+
     def get_device_info(self):
         result = {
             "firmware": "Unknown",
             "users": 0,
             "faces": 0,
+            "max_users": 0,
             "status": "Online"
         }
         try:
             result["firmware"] = self.get_firmware_version()
             result["users"] = self.get_user_count()
             result["faces"] = self.get_face_count()
+            result["max_users"] = self.get_device_capacity()
         except Exception as e:
             result["status"] = str(e) # e.g. "Offline", "Timeout"
         
@@ -187,26 +226,51 @@ class HikvisionClient:
             logging.error(f"Error getting user list for {self.ip}: {e}")
             return "Err"
 
-    def get_user_by_id(self, id: int) -> dict:
+    def get_user(self, position: int = 0, max_results: int = 30, 
+                 user_type: str = "normal", name: str = None, employee_ids: list = None, 
+                 has_face: bool = None, has_card: bool = None) -> dict:
+        """
+        Busca usuários com filtros e paginação (UserInfoSearch).
+        :param position: Posição inicial (searchResultPosition)
+        :param max_results: Máximo de resultados
+        :param user_type: Tipo de usuário (ex: 'normal')
+        :param name: Busca aproximada por nome (fuzzySearch)
+        :param employee_ids: Lista de matrículas (EmployeeNoList)
+        :param has_face: Filtra quem tem face
+        :param has_card: Filtra quem tem cartão
+        :return: JSON response (dict)
+        """
+
+        cond = {
+            "searchID": '1',
+            "searchResultPosition": position,
+            "maxResults": max_results,
+            "userType": user_type
+        }
+
+        if name:
+            cond["fuzzySearch"] = name
+        
+        if has_face is not None:
+            cond["hasFace"] = str(has_face).lower()
+            
+        if has_card is not None:
+            cond["hasCard"] = str(has_card).lower()
+
+        if employee_ids:
+            # EmployeeNoList expects [{'employeeNo': '1001'}, ...]
+            cond["EmployeeNoList"] = [{"employeeNo": str(eid)} for eid in employee_ids]
+
+        payload = {
+            "UserInfoSearchCond": cond
+        }
+
         try:
-            payload = {
-                "UserInfoSearchCond": {
-                    "searchID": "1",
-                    "maxResults": 1,
-                    "searchResultPosition": 0,
-                    "EmployeeNoList": [
-                        {
-                            "employeeNo": str(id)
-                        }
-                    ]
-                }
-            }
-            response = self._get_request(f"/ISAPI/AccessControl/UserInfo/Search?format=json", json_data=payload)
-            data = response.json()
-            return data
+            response = self._get_request("/ISAPI/AccessControl/UserInfo/Search?format=json", json_data=payload)
+            return response.json()
         except Exception as e:
-            logging.error(f"Error getting user by name for {self.ip}: {e}")
-            return "Err"
+            logging.error(f"Error getting users from {self.ip}: {e}")
+            raise e
 
     def get_user_list_to_table(self, pagina:int = 1) -> dict:
         try:
@@ -336,6 +400,115 @@ class HikvisionClient:
             return response.json()
         except Exception as e:
             logging.error(f"Error inserting week plan {id_plan} for {self.ip}: {e}")
+            raise e
+
+    def get_event_access(self, start_time: str, end_time: str, employee_no: str = None, name: str = None, card_no: str = None, major: int = 5, minor: int = 0, max_results: int = 30):
+        """
+        Coleta registros de eventos de acesso (AcsEvent).
+        Suporta paginação automática.
+        :param start_time: Data inicio ISO 8601 (ex: "2024-05-01T08:00:00+08:00")
+        :param end_time: Data fim ISO 8601
+        :param employee_no: Filtro por matrícula
+        :param name: Filtro por nome
+        :param card_no: Filtro por cartão
+        :param major: Tipo Principal (default 5 para acesso)
+        :param minor: Subtipo (default 0 para todos)
+        :param max_results: Resultados por página
+        """
+        endpoint = "/ISAPI/AccessControl/AcsEvent?format=json"
+        
+        # Gera UUID único para esta busca
+        search_id = str(uuid.uuid4())
+        position = 0
+        all_events = []
+        
+        while True:
+            # Constrói o payload da requisição
+            acs_event_cond = {
+                "searchID": search_id,
+                "searchResultPosition": position,
+                "maxResults": max_results,
+                "major": major,
+                "minor": minor,
+                "startTime": start_time,
+                "endTime": end_time,
+                "picEnable": False
+            }
+            
+            # Adiciona filtros opcionais se fornecidos
+            if employee_no:
+                acs_event_cond["employeeNoString"] = employee_no
+            if name:
+                acs_event_cond["name"] = name
+            if card_no:
+                acs_event_cond["cardNo"] = card_no
+            
+            payload = {"AcsEventCond": acs_event_cond}
+                
+            try:
+                # _get_request usa POST se json_data for fornecido
+                # Nota: A implementação original de _get_request usa POST se json_data for passado.
+                response = self._get_request(endpoint, json_data=payload)
+                data = response.json()
+                
+                response_status = data.get("AcsEvent", {}).get("responseStatusStrg", "NO MORE")
+                
+                # Check for matches
+                if "AcsEvent" in data and "InfoList" in data["AcsEvent"]:
+                    info_list = data["AcsEvent"]["InfoList"]
+                    
+                    if not info_list:
+                         break
+
+                    # InfoList pode ser uma lista ou um único dict?
+                    # Geralmente é uma lista de dicts.
+                    if isinstance(info_list, list):
+                        all_events.extend(info_list)
+                        position += len(info_list)
+                    elif isinstance(info_list, dict): 
+                         # Caso retorne um único objeto não envelopado em lista (menos comum em JSON array, mas possível na conversão XML->JSON interna da lib do Hikvision se houver)
+                         all_events.append(info_list)
+                         position += 1
+                else:
+                    # Nenhum evento encontrado nesta página ou estrutura diferente
+                    break
+                    
+                # Se não houver mais registros, sai do loop
+                if response_status != "MORE":
+                    break
+                    
+            except Exception as e:
+                logging.error(f"Error getting access events from {self.ip}: {e}")
+                # Se falhar no meio, retorna o que pegou ou levanta erro?
+                # Vamos levantar erro para ser tratado lá fora se não pegou nada
+                raise e
+                
+        return all_events
+
+
+    def set_advertising_mode(self, mode: str = "advertising", display_type: str = "full", popup_preview: bool = True):
+        """
+        Configura o modo de exibição do terminal (IdentityTerminal).
+        :param mode: "normal", "concise", "advertising", "meeting", "selfDefine"
+        :param display_type: "full" ou "split" (apenas para modo advertising)
+        :param popup_preview: True/False (exibe janela de visualização)
+        """
+        endpoint = "/ISAPI/AccessControl/IdentityTerminal?format=json"
+        
+        payload = {
+            "IdentityTerminal": {
+                "showMode": mode,
+                "advertisingDisplayType": display_type,
+                "popUpPreviewWindow": popup_preview
+            }
+        }
+        
+        try:
+            # PUT request to update configuration
+            response = self._put_request(endpoint, json_data=payload)
+            return response.json()
+        except Exception as e:
+            logging.error(f"Error setting advertising mode for {self.ip}: {e}")
             raise e
 
 

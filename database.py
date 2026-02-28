@@ -19,7 +19,7 @@ class Database:
             conn = pyodbc.connect(self.connection_string, timeout=5)
             cursor = conn.cursor()
             # Select relevant columns. Assuming 'Name' is the description.
-            query = "SELECT Name, IP, Username, Password FROM hardware WHERE IP IS NOT NULL AND IP <> ''"
+            query = "SELECT Name, IP, Username, Password FROM hardware WHERE IP IS NOT NULL AND IP <> '' AND HardwareType = 7 ORDER BY IP"
             cursor.execute(query)
             
             for row in cursor.fetchall():
@@ -36,3 +36,15 @@ class Database:
             raise e
             
         return devices
+
+    def get_total_entityidentifier(self):
+        try:
+            conn = pyodbc.connect(self.connection_string, timeout=5)
+            cursor = conn.cursor()
+            cursor.execute("SELECT count(*) FROM dbo.entityidentifier")
+            count = cursor.fetchone()[0]
+            conn.close()
+            return count
+        except Exception as e:
+            logging.error(f"Database error getting user count: {e}")
+            return 0

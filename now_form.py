@@ -59,3 +59,21 @@ if banco_conectado:
             
             st.write(report)
 
+    if st.button("Ativar modo advertising (Propaganda)"):
+        progress_bar = st.progress(0, text="Iniciando...")
+        mensage = st.error
+        total = len(devices)
+        for atual, device in enumerate(devices):
+            try:
+                client = HikvisionClient(device['ip'], USER, PASS)
+                progress_bar.progress((atual+1)/total, text=f"Conectado ao equipamento {device['ip']}")
+                client.set_advertising_mode(mode="advertising", display_type="full", popup_preview=True)
+                report['success'] += 1
+                mensage(f"Equipamento {device['ip']} ativado")
+            except Exception as e:
+                report['error'] += 1
+                report['devices_error'].append(device['ip'])
+                mensage(f"Erro ao conectar ao equipamento {device['ip']}: {e}")
+                continue
+            
+        st.write(report)
